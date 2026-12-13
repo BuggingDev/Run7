@@ -1,0 +1,43 @@
+name: Release checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  arch:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    timeout-minutes: 20
+    steps:
+      - name: Install Arch build dependencies
+        run: |
+          pacman -Syu --needed --noconfirm git cmake ninja gcc pkgconf wayland wayland-protocols \
+            plasma-wayland-protocols libxkbcommon cairo pango glib2 curl json-glib dbus rsync \
+            qt6-base qt6-declarative kconfig python python-gobject ffmpeg imagemagick poppler tesseract tesseract-data-eng ttf-dejavu
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and test Run7
+        run: |
+          work=$(mktemp -d)
+          export XDG_CACHE_HOME=$work/cache
+          export XDG_CONFIG_HOME=$work/config
+          export XDG_STATE_HOME=$work/state
+          unset DBUS_SESSION_BUS_ADDRESS
+          python3 tests/local-tools.py
+          cmake -S . -B "$work/run7" -G Ninja -DRUN7_TESTS=ON \
+              -DCMAKE_INSTALL_PREFIX=/usr/local -DCMAKE_INSTALL_SYSCONFDIR=/etc
+          cmake --build "$work/run7" --parallel 4
+          ctest --test-dir "$work/run7" --output-on-failure
+          dbus-run-session -- "$work/run7/tools-test" --runner-test
+          DESTDIR="$work/stage" cmake --install "$work/run7"
+          "$work/stage/usr/local/bin/run7" --version
+          test -f "$work/stage/etc/xdg/autostart/run7.desktop"
+          python3 tests/browser-host.py "$work/stage/usr/local/bin/run7" \
+              "$work/stage/usr/local/share/run7/browser/run7-browser.xpi"

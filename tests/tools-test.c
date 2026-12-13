@@ -5,8 +5,14 @@
 // pacman questions it refuses. Build with cmake -DRUN7_TESTS=ON.
 
 #include "../src/tools.h"
+#include "../src/apps.h"
 #include "../src/json.h"
+#include "../src/jobs.h"
+#include "../src/local.h"
+#include "../src/settings.h"
 
+#include <cairo.h>
+#include <cairo-pdf.h>
 #include <gio/gio.h>
 #include <glib/gstdio.h>
 #include <math.h>
@@ -172,7 +178,7 @@ static gboolean too_long(gpointer data)
 }
 
 // Runs a tool with JSON arguments, answering a card as told
-static JsonObject *call(const char *name, const char *arguments, Answer answer)
+static JsonObject *call_args(const char *name, JsonObject *args, Answer answer, bool local)
 {
     g_clear_pointer(&t.result, json_object_unref);
     g_clear_pointer(&t.title, g_free);
@@ -184,9 +190,10 @@ static JsonObject *call(const char *name, const char *arguments, Answer answer)
     g_string_truncate(t.activities, 0);
     g_string_truncate(t.sources, 0);
     g_string_truncate(t.research, 0);
-    g_autoptr(JsonParser) parser = json_parser_new();
-    JsonObject *args = parse_object(parser, arguments, -1);
-    tools_execute(name, args, done, NULL);
+    if (local)
+        tools_execute_local(name, args, done, NULL);
+    else
+        tools_execute(name, args, done, NULL);
     if (!t.result)
     {
         guint guard = g_timeout_add_seconds(60, too_long, NULL);
@@ -196,6 +203,18 @@ static JsonObject *call(const char *name, const char *arguments, Answer answer)
     if (answer != NO_CARD && !t.asked)
         printf("  %s asked nothing\n", name);
     return t.result;
+}
+
+static JsonObject *call(const char *name, const char *arguments, Answer answer)
+{
+    g_autoptr(JsonParser) parser = json_parser_new();
+    return call_args(name, parse_object(parser, arguments, -1), answer, false);
+}
+
+static JsonObject *local_call(const char *name, const char *arguments, Answer answer)
+{
+    g_autoptr(JsonParser) parser = json_parser_new();
+    return call_args(name, parse_object(parser, arguments, -1), answer, true);
 }
 
 static bool has_error(JsonObject *o)
@@ -521,6 +540,348 @@ static bool holds(const char *folder, const char *name, const char *text)
     return g_file_get_contents(path, &content, NULL, NULL) && strcmp(content, text) == 0;
 }
 
+static void draw_fixture(const char *path, bool pdf)
+{
+    cairo_surface_t *surface = pdf ? cairo_pdf_surface_create(path, 850, 220) :
+        cairo_image_surface_create(CAIRO_FORMAT_RGB24, 850, 220);
+    cairo_t *cr = cairo_create(surface);
+    cairo_set_source_rgb(cr, 1, 1, 1);
+    cairo_paint(cr);
+    cairo_select_font_face(cr, "DejaVu Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+    cairo_set_font_size(cr, 76);
+    cairo_set_source_rgb(cr, 0, 0, 0);
+    cairo_move_to(cr, 34, 128);
+    cairo_show_text(cr, "RUN7 52 FILES");
+    if (pdf)
+        cairo_show_page(cr);
+    else
+        cairo_surface_write_to_png(surface, path);
+    cairo_destroy(cr);
+    cairo_surface_destroy(surface);
+}
+
+static void local_actions(const char *home)
+{
+    g_autoptr(LocalAction) create = local_action_parse("Burada 52 tane sa.txt oluştur");
+    check(create && g_str_equal(create->tool, "create_files") && json_object_get_int_member(create->args, "count") == 52 &&
+        g_str_equal(string_member(create->args, "name", ""), "sa.txt"), "the Turkish command parses a file name and exact count");
+    if (create)
+    {
+        put(home, "offline/.keep", "");
+        json_object_set_string_member(create->args, "folder", "offline");
+        JsonObject *o = call_args(create->tool, create->args, ALLOW, true);
+        check(o && json_object_get_int_member(o, "created") == 52 && t.asked && there(home, "offline/sa (52).txt"),
+            "a Turkish bulk command finishes on the local tool path");
+    }
+    g_autoptr(LocalAction) recent = local_action_parse("Son 7 günde indirdiğim PDF’leri bul");
+    check(recent && json_object_get_int_member(recent->args, "days") == 7, "the Turkish downloads query sets the date filter");
+    g_autoptr(LocalAction) actions = local_action_parse("Seçili görselleri 1280 piksele küçült");
+    check(actions && json_object_get_int_member(actions->args, "width") == 1280, "the Turkish resize command sets its width");
+    g_autoptr(LocalAction) invalid = local_action_parse("> touch unrelated.txt");
+    check(!invalid, "shell commands remain separate from local actions");
+
+    put(home, "local-batch/first.txt", "first");
+    put(home, "local-batch/second.txt", "second");
+    put(home, "local-batch/tatil-002.txt", "occupied");
+    JsonObject *o = local_call("batch_rename",
+        "{\"pattern\":\"tatil-001.txt\",\"paths\":[\"local-batch/first.txt\",\"local-batch/second.txt\"]}", ALLOW);
+    check(o && t.asked && json_object_get_int_member(o, "completed") == 1 &&
+        json_object_get_int_member(o, "failed") == 1 && holds(home, "local-batch/tatil-002.txt", "occupied"),
+        "batch renaming previews the mapping and preserves an occupied destination");
+    g_autoptr(JsonObject) retry = o && object_member(o, "retry") ? json_object_ref(object_member(o, "retry")) : NULL;
+    g_autofree char *conflict = at(home, "local-batch/tatil-002.txt");
+    g_unlink(conflict);
+    if (retry)
+        o = call_args("batch_rename", retry, ALLOW, true);
+    check(retry && o && json_object_get_int_member(o, "completed") == 1 && holds(home, "local-batch/tatil-002.txt", "second"),
+        "retry preserves the failed item's original mapping");
+    o = local_call("undo_files", "{}", ALLOW);
+    check(o && json_object_get_int_member(o, "undone") == 1 && holds(home, "local-batch/second.txt", "second"),
+        "a single retry can be undone");
+
+    o = local_call("workspace_save", "{\"definition\":\"Deneme | local-batch | https://example.org/\"}", NO_CARD);
+    check(o && bool_member(o, "saved", false), "a workspace is saved using the focused folder tools");
+    g_autofree char *workspace = local_workspace_match("deneme");
+    check(g_strcmp0(workspace, "Deneme") == 0, "a saved workspace can be found by name");
+    o = local_call("workspace_list", "{}", NO_CARD);
+    check(o && g_strcmp0(string_at(array_member(o, "workspaces"), 0, ""), "Deneme") == 0, "saved workspaces are listed");
+
+    g_autofree char *image = at(home, "local-batch/test.png");
+    draw_fixture(image, false);
+    g_autofree char *magick = g_find_program_in_path("magick");
+    if (magick)
+    {
+        o = local_call("resize_images", "{\"width\":320,\"paths\":[\"local-batch/test.png\"]}", ALLOW);
+        g_autofree char *output = at(home, "local-batch/test-320px.png");
+        cairo_surface_t *png = cairo_image_surface_create_from_png(output);
+        check(o && t.asked && !has_error(o) && cairo_image_surface_get_width(png) == 320 && there(home, "local-batch/test.png"),
+            "resizing writes a new PNG at the requested width");
+        cairo_surface_destroy(png);
+    }
+    g_autofree char *pdfunite = g_find_program_in_path("pdfunite");
+    if (pdfunite)
+    {
+        g_autofree char *first = at(home, "local-batch/one.pdf");
+        g_autofree char *second = at(home, "local-batch/two.pdf");
+        draw_fixture(first, true);
+        draw_fixture(second, true);
+        o = local_call("merge_pdfs", "{\"paths\":[\"local-batch/one.pdf\",\"local-batch/two.pdf\"]}", ALLOW);
+        check(o && t.asked && !has_error(o) && json_object_get_int_member(o, "completed") == 2 &&
+            there(home, "local-batch/Merged.pdf") && there(home, "local-batch/one.pdf"), "PDF merging creates a separate document");
+    }
+    g_autofree char *ocr = g_find_program_in_path("tesseract");
+    if (ocr)
+    {
+        o = local_call("ocr_region", "{\"path\":\"local-batch/test.png\",\"copy\":false,\"language\":\"eng\"}", NO_CARD);
+        check(o && !has_error(o) && strstr(string_member(o, "ocr_text", ""), "RUN7 52 FILES"),
+            "OCR recognizes text on a real image");
+    }
+    check(!declared("ocr_region") && !declared("shared_summary") && !declared("workspace_open"),
+        "OCR, shared tabs and workspace operations stay on the explicit local path");
+}
+
+static const Result *search_result_at(Query *query, guint index)
+{
+    GPtrArray *results = query_results(query);
+    return index < results->len ? g_ptr_array_index(results, index) : NULL;
+}
+
+static void mock_match(GDBusConnection *bus, const char *sender, const char *path, const char *interface,
+                       const char *method, GVariant *parameters, GDBusMethodInvocation *invocation, gpointer data)
+{
+    GVariantBuilder matches;
+    g_variant_builder_init(&matches, G_VARIANT_TYPE("a(sssida{sv})"));
+    g_variant_builder_add(&matches, "(sssida{sv})", "item", "Mock window", "window", 90, 0.9, NULL);
+    g_dbus_method_invocation_return_value(invocation, g_variant_new("(a(sssida{sv}))", &matches));
+}
+
+static void runner_changed(Query *query, void *data)
+{
+    check(data != NULL, "cancelled searches never notify");
+    if (data && !query_pending(query))
+        g_main_loop_quit(t.loop);
+}
+
+// Called only in a private dbus-run-session. Match the test connection by
+// wildcard so the query has to finish ListNames before sending Match.
+static void runner_search(const char *home)
+{
+    static const GDBusInterfaceVTable vtable = { mock_match };
+    g_autoptr(GDBusConnection) bus = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, NULL);
+    g_assert_nonnull(bus);
+    g_autoptr(GDBusNodeInfo) node = g_dbus_node_info_new_for_xml(
+        "<node><interface name='org.kde.krunner1'><method name='Match'><arg type='s' direction='in'/>"
+        "<arg type='a(sssida{sv})' direction='out'/></method></interface></node>", NULL);
+    guint id = g_dbus_connection_register_object(bus, "/Runner", node->interfaces[0], &vtable, NULL, NULL, NULL);
+    g_assert_cmpuint(id, >, 0);
+    g_autofree char *plugin = g_strdup_printf("[Desktop Entry]\nName=Test\nX-Plasma-API=DBus\n"
+        "X-Plasma-DBusRunner-Service=%s*\nX-Plasma-DBusRunner-Path=/Runner\nX-KDE-PluginInfo-Name=run7mock\n",
+        g_dbus_connection_get_unique_name(bus));
+    put(home, ".local/share/krunner/dbusplugins/mock.desktop", plugin);
+    for (int pass = 0; pass < 2; ++pass)
+    {
+        // First cancel while connecting, then while listing names on a warm bus.
+        query_free(query_new("previous", runner_changed, NULL));
+        Query *query = query_new("run7mock", runner_changed, t.loop);
+        check(query_pending(query) && query_results(query)->len, "local results while discovery is pending");
+        guint timeout = g_timeout_add_seconds(5, too_long, NULL);
+        g_main_loop_run(t.loop);
+        if (g_main_context_find_source_by_id(NULL, timeout))
+            g_source_remove(timeout);
+        bool found = false;
+        GPtrArray *results = query_results(query);
+        for (guint i = 0; i < results->len; ++i)
+        {
+            const Result *r = g_ptr_array_index(results, i);
+            found |= r->kind == KIND_RUNNER && g_str_equal(r->title, "Mock window");
+        }
+        check(!query_pending(query) && found, "wildcard runner finished and returned a result");
+        query_free(query);
+    }
+    g_dbus_connection_unregister_object(bus, id);
+}
+
+static void launcher_favorites(const char *home)
+{
+    Query *tabs = query_new("", NULL, NULL);
+    for (int i = 95; i >= 0; --i)
+    {
+        g_autofree char *title = g_strdup_printf("Tab %02d", i);
+        query_add_tab(tabs, title, title, NULL);
+    }
+    check(query_results(tabs)->len == 60 && g_str_equal(search_result_at(tabs, 0)->title, "Tab 00") &&
+          g_str_equal(search_result_at(tabs, 59)->title, "Tab 59"), "tab batches are sorted before applying the limit");
+    query_free(tabs);
+
+    JsonObject *saved = local_call("workflow_save",
+        "{\"definition\":\"Faturalar; Arşiv | selection | ~ | copy\"}", NO_CARD);
+    check(saved && bool_member(saved, "workflow_saved", false), "the workflow can be saved before pinning it");
+
+    Query *workspaces = query_saved(KIND_WORKSPACE, NULL);
+    Query *workflows = query_saved(KIND_WORKFLOW, NULL);
+    Query *apps = query_new("Fakeview Picture Viewer", NULL, NULL);
+    const Result *workspace = search_result_at(workspaces, 0);
+    const Result *workflow = search_result_at(workflows, 0);
+    const Result *app = search_result_at(apps, 0);
+    check(workspace && workspace->kind == KIND_WORKSPACE && g_str_equal(workspace->target, "open workspace Deneme"),
+        "the workspace list offers an executable entry for the saved workspace");
+    check(workflow && workflow->kind == KIND_WORKFLOW && g_str_equal(workflow->target, "run workflow Faturalar; Arşiv"),
+        "the workflow list runs the saved recipe through the normal action command");
+    check(app && app->kind == KIND_APP && g_str_equal(app->id, "app:run7-fake-viewer.desktop"),
+        "the app search finds the installed desktop entry");
+    check(query_toggle_pin(workspaces, workspace) && query_toggle_pin(apps, app) &&
+        query_toggle_pin(workflows, workflow) && result_is_pinned(workflows, workflow),
+        "pinning independent search results preserves the other favorites");
+
+    g_autofree char *path = at(home, ".config/run7/run7.conf");
+    g_autoptr(GKeyFile) config = g_key_file_new();
+    check(g_key_file_load_from_file(config, path, G_KEY_FILE_NONE, NULL), "favorites are written to the Run7 settings file");
+    g_auto(GStrv) ids = g_key_file_get_string_list(config, "Launcher", "Favorites", NULL, NULL);
+    check(ids && g_strv_length(ids) == 3 && g_str_equal(ids[0], "workflow:Faturalar; Arşiv"),
+        "the saved favorites preserve Unicode, punctuation and pin order");
+
+    Query *landing = query_new("", NULL, NULL);
+    query_add_action(landing, "Explorer action", NULL, "folder", "zip selection", false);
+    query_add_favorites(landing);
+    check(query_results(landing)->len == 4 && search_result_at(landing, 0)->kind == KIND_ACTION &&
+        search_result_at(landing, 1)->kind == KIND_WORKFLOW && search_result_at(landing, 2)->kind == KIND_APP &&
+        search_result_at(landing, 3)->kind == KIND_WORKSPACE, "empty search shows the pins after the Explorer actions");
+    check(!query_toggle_pin(landing, search_result_at(landing, 0)), "transient Explorer actions cannot be pinned");
+    check(query_toggle_pin(landing, search_result_at(landing, 2)) && !result_is_pinned(landing, search_result_at(landing, 2)),
+        "the same shortcut removes a pin");
+    settings_set("Workflow Faturalar; Arşiv", "Definition", NULL);
+    Query *reopened = query_new("", NULL, NULL);
+    query_add_favorites(reopened);
+    const Result *remaining = search_result_at(reopened, 0);
+    check(query_results(reopened)->len == 1 && remaining->kind == KIND_WORKSPACE,
+        "unpinning and a missing recipe leave the valid workspace favorite");
+    query_free(reopened);
+    query_free(landing);
+    query_free(apps);
+    query_free(workflows);
+    query_free(workspaces);
+}
+
+static void workflow_and_recovery(const char *home)
+{
+    check(match_text("system monitor", "system monitor") == 100 &&
+        match_text("system monitor", "sys") == 90 &&
+        match_text("system monitor", "mon") == 80 &&
+        match_text("system monitor", "sm") == 70 &&
+        match_text("system monitor", "mon  sys") == 75 &&
+        match_text("system monitor", "on sys") == 0 &&
+        match_text("system monitor", "yst") == 55 &&
+        match_text("system monitor", "   ") == 0 &&
+        match_text("şablon-düzenle", "düz şab") == 75,
+        "word starts, initials, substrings and multiword UTF-8 queries keep their ranking");
+    put(home, "workflow-in/first.txt", "first line\ngaranti numarası 544\n");
+    put(home, "workflow-in/second.txt", "second line\n");
+    put(home, "workflow-out/.keep", "");
+    check(match_typo("ekran paylasimi", "ekrn paylasimi") && match_typo("waterfox", "waterofx") &&
+        !match_typo("waterfox", "wat") && !match_typo("waterfox", "waterfox"),
+        "fallback matching tolerates one missing letter or transposition");
+    JsonObject *version = local_call("workflow_save", "{\"definition\":\"Sürüm | selection | workflow-out | copy\"}", NO_CARD);
+    check(bool_member(version, "workflow_saved", false), "the first workflow version is saved");
+    version = local_call("workflow_save", "{\"definition\":\"Sürüm | selection | workflow-out | zip belgeler.zip\"}", NO_CARD);
+    check(bool_member(version, "workflow_saved", false), "editing a workflow saves a newer definition");
+    version = local_call("workflow_versions", "{\"name\":\"Sürüm\"}", NO_CARD);
+    check(strstr(string_member(version, "summary", ""), "| copy") != NULL, "the original definition appears in history");
+    version = local_call("workflow_restore", "{\"name\":\"Sürüm\",\"version\":\"1\"}", ALLOW);
+    check(t.asked && bool_member(version, "workflow_saved", false), "restoring a workflow version asks first");
+    version = local_call("workflow_edit", "{\"name\":\"Sürüm\"}", NO_CARD);
+    check(g_str_has_prefix(string_member(version, "input", ""), "save workflow Sürüm | selection") &&
+        g_str_has_suffix(string_member(version, "input", ""), "| copy"), "editing prefills the restored definition");
+    settings_set("Gemini", "ApiKey", "not-for-backup");
+    JsonObject *backup = local_call("settings_export", "{\"path\":\"run7-backup.conf\"}", NO_CARD);
+    g_autofree char *backup_data = NULL;
+    g_autofree char *backup_path = at(home, "run7-backup.conf");
+    check(!has_error(backup) && g_file_get_contents(backup_path, &backup_data, NULL, NULL) &&
+        strstr(backup_data, "[Workflow Sürüm]") && !strstr(backup_data, "not-for-backup"), "backup includes workflows and omits API keys");
+    settings_set("Workflow Sürüm", "Definition", "changed");
+    backup = local_call("settings_import", "{\"path\":\"run7-backup.conf\"}", ALLOW);
+    g_autofree char *restored = settings_get("Workflow Sürüm", "Definition");
+    check(t.asked && !has_error(backup) && g_str_has_suffix(restored ? restored : "", "| copy"), "backup import previews and restores the definition");
+    g_autofree char *still_private = settings_get("Gemini", "ApiKey");
+    check(g_strcmp0(still_private, "not-for-backup") == 0, "restoring portable settings preserves the API key");
+    settings_set("Gemini", "ApiKey", NULL);
+    g_autoptr(LocalAction) search = local_action_parse("Son 30 gündeki PDF’lerde “garanti” ara");
+    check(search && g_str_equal(search->tool, "find_content") && bool_member(search->args, "pdf_only", false) &&
+        g_str_equal(string_member(search->args, "query", ""), "garanti"), "the recent PDF search understands quoted Turkish phrases");
+    g_autoptr(LocalAction) contents = local_action_parse("İçerikte ara garanti | ~/İstanbul");
+    g_autoptr(LocalAction) recipe = local_action_parse("İş akışı kaydet Deneme | seçim | ~ | kopyala");
+    check(contents && recipe && g_str_equal(contents->tool, "find_content") && g_str_equal(recipe->tool, "workflow_save") &&
+        g_str_equal(string_member(contents->args, "folder", ""), "~/İstanbul"),
+        "Turkish capital İ starts a command without changing its path arguments");
+    JsonObject *o = local_call("find_content", "{\"query\":\"GARANTI\",\"folder\":\"workflow-in\"}", NO_CARD);
+    JsonArray *docs = array_member(o, "documents");
+    JsonObject *doc = object_at(docs, 0);
+    check(docs && json_array_get_length(docs) == 1 && int_member(doc, "position", 0) == 2 &&
+        strstr(string_member(doc, "snippet", ""), "garanti"), "content search returns the text line and matching excerpt");
+
+    o = local_call("clipboard_link", "{\"clipboard\":\"https://example.org/doc?utm_source=ad&lang=tr&id=2#one\"}", NO_CARD);
+    check(g_str_equal(string_member(o, "clipboard_result", ""), "https://example.org/doc?lang=tr&id=2#one"),
+        "clipboard link cleaning preserves other parameters and the fragment");
+    o = local_call("clipboard_csv", "{\"clipboard\":\"a\\tb\\n1\\t\\\"iki\\tüç\\\"\\n\"}", NO_CARD);
+    check(g_str_equal(string_member(o, "clipboard_result", ""), "\"a\",\"b\"\n\"1\",\"iki\tüç\"\n"),
+        "clipboard CSV preserves tabs inside quoted spreadsheet cells");
+    o = local_call("clipboard_json", "{\"clipboard\":\"{\\\"a\\\":1}\"}", NO_CARD);
+    check(strstr(string_member(o, "clipboard_result", ""), "\n") != NULL, "clipboard JSON is formatted locally");
+    o = local_call("clipboard_note", "{\"clipboard\":\"My note\",\"name\":\"note.txt\",\"folder\":\"workflow-out\"}", ALLOW);
+    check(t.asked && !has_error(o) && holds(home, "workflow-out/note.txt", "My note"),
+        "saving clipboard text previews and creates a note");
+
+    g_autofree char *pdfunite = g_find_program_in_path("pdfunite");
+    if (pdfunite)
+    {
+        put(home, "Downloads/.keep", "");
+        g_autofree char *first = at(home, "Downloads/a.pdf");
+        g_autofree char *second = at(home, "Downloads/b.pdf");
+        draw_fixture(first, true);
+        draw_fixture(second, true);
+        o = local_call("find_content", "{\"query\":\"RUN7\",\"folder\":\"Downloads\",\"pdf_only\":true}", NO_CARD);
+        docs = array_member(o, "documents");
+        doc = object_at(docs, 0);
+        check(docs && json_array_get_length(docs) == 2 && bool_member(doc, "pdf", false) &&
+            int_member(doc, "position", 0) == 1 && strstr(string_member(doc, "snippet", ""), "RUN7"),
+            "search uses the PDF text layer and reports the matching page");
+        o = local_call("workflow_save", "{\"definition\":\"Belgeler | pdf 30 RUN7 | workflow-out | birleştir Paket.pdf | aç\"}", NO_CARD);
+        check(bool_member(o, "workflow_saved", false) && !t.asked, "a workflow with a PDF selector is saved");
+        o = local_call("workflow_run", "{\"name\":\"belgeler\"}", ALLOW);
+        const char *output = string_member(o, "output", "");
+        check(t.asked && !has_error(o) && int_member(o, "completed", 0) == 2 &&
+            g_str_has_suffix(output, "/Paket.pdf") && g_file_test(output, G_FILE_TEST_IS_REGULAR) &&
+            bool_member(o, "open_result", false) && g_file_test(first, G_FILE_TEST_IS_REGULAR),
+            "a saved workflow previews, copies, combines and publishes dated PDF files");
+    }
+
+    put(home, "job-input/first.txt", "first");
+    put(home, "job-input/second.txt", "second");
+    put(home, "job-output/payload", "first");
+    g_autofree char *folder = at(home, "job-output");
+    g_autofree char *payload = at(home, "job-output/payload");
+    g_autofree char *target = at(home, "job-output/first.txt");
+    g_autoptr(GPtrArray) sources = g_ptr_array_new_with_free_func(g_free);
+    g_ptr_array_add(sources, at(home, "job-input/first.txt"));
+    g_ptr_array_add(sources, at(home, "job-input/second.txt"));
+    g_autoptr(JsonObject) job = job_plan("copy", folder, NULL, 0, sources, NULL, NULL);
+    bool intent = job && job_checkpoint(job, 0, payload, target) && g_rename(payload, target) == 0;
+    check(intent, "a file copy writes its intent before publishing an output");
+    if (intent)
+    {
+        g_autofree char *id = g_strdup(string_member(job, "id", ""));
+        g_clear_pointer(&job, json_object_unref);
+        job = job_lookup(id);
+        check(job && job_done(job, 0) && !job_done(job, 1), "a reopened job recognizes a committed file after an interruption");
+        g_autofree char *args = g_strdup_printf("{\"job_id\":\"%s\"}", id);
+        o = local_call("resume_job", args, ALLOW);
+        check(t.asked && int_member(o, "job_done", 0) == 2 && int_member(o, "transferred", 0) == 1 &&
+            holds(home, "job-output/first.txt", "first") && holds(home, "job-output/second.txt", "second") &&
+            !there(home, "job-output/first (2).txt"), "resuming a saved job processes only the remaining file");
+    }
+    check(!declared("find_content") && !declared("workflow_run") && !declared("clipboard_note") && !declared("resume_job"),
+        "clipboard, local content and saved jobs are only exposed to local actions");
+}
+
 static void download_round_trip(const char *home)
 {
     check(declared("download"), "download is offered");
@@ -585,11 +946,26 @@ static bool make_zip(const char *home, const char *zip, const char *const *membe
     return ok && g_spawn_check_wait_status(status, NULL);
 }
 
-int main(void)
+static int finish_tests(const char *home)
+{
+    g_clear_pointer(&t.result, json_object_unref);
+    g_autofree char *remove = g_strdup_printf("rm -rf -- '%s'", home);
+    if (g_str_has_prefix(home, g_get_tmp_dir()) && strstr(home, "run7-tools-"))
+        g_spawn_command_line_sync(remove, NULL, NULL, NULL, NULL);
+    printf("%d of %d passed\n", total - failed, total);
+    return failed ? 1 : 0;
+}
+
+int main(int argc, char **argv)
 {
     g_autofree char *home = g_dir_make_tmp("run7-tools-XXXXXX", NULL);
     g_setenv("HOME", home, TRUE);
     g_unsetenv("XDG_DATA_HOME");
+    g_autofree char *test_programs = at(home, "test-programs");
+    g_autofree char *test_path = g_strconcat(test_programs, ":", g_getenv("PATH") ?: "/usr/bin", NULL);
+    g_setenv("PATH", test_path, TRUE);
+    g_autofree char *state_dir = g_build_filename(home, ".local", "state", NULL);
+    g_setenv("XDG_STATE_HOME", state_dir, TRUE);
     g_autofree char *config_dir = at(home, ".config");
     g_setenv("XDG_CONFIG_HOME", config_dir, TRUE);
     g_setenv("LC_ALL", "C.UTF-8", TRUE);
@@ -597,11 +973,25 @@ int main(void)
     g_autofree char *exports = g_build_filename(home, "fp/flatpak/exports/share", NULL);
     g_autofree char *data_dirs = g_strconcat(exports, ":/usr/local/share:/usr/share", NULL);
     g_setenv("XDG_DATA_DIRS", data_dirs, TRUE);
+    // The optional MPRIS round trip supplies its own bus. Ordinary tests
+    // have no media player or KWin and must stay off the user's session bus.
+    bool mpris_mock = g_getenv("RUN7_MPRIS_MOCK") != NULL;
+    bool runner_mock = argc == 2 && g_str_equal(argv[1], "--runner-test");
+    if (runner_mock)
+        g_setenv("XDG_DATA_DIRS", exports, TRUE);
+    else if (!mpris_mock)
+        g_test_dbus_unset();
     t.loop = g_main_loop_new(NULL, FALSE);
+    if (runner_mock)
+    {
+        runner_search(home);
+        return finish_tests(home);
+    }
     t.activities = g_string_new(NULL);
     t.sources = g_string_new(NULL);
     t.research = g_string_new(NULL);
     tools_init(&Handler, NULL);
+    local_actions(home);
 
     put(home, "notes.txt", "hello\n");
     put(home, "Documents/report.txt", "report\n");
@@ -630,6 +1020,7 @@ int main(void)
         "{\"type\":\"extension\",\"defaultLocale\":{\"name\":\"Internal\"},\"hidden\":true}]}");
     put(home, "fp/flatpak/exports/share/applications/org.run7.FakeFlat.desktop",
         "[Desktop Entry]\nType=Application\nName=Fake Flat\nExec=flatpak run org.run7.FakeFlat\n");
+    launcher_favorites(home);
     put(home, "run-me.sh", "#!/bin/sh\necho hi\n");
     g_autofree char *script = at(home, "run-me.sh");
     g_chmod(script, 0755);
@@ -652,8 +1043,15 @@ int main(void)
 
     check(declared("create_files"), "create_files is offered");
     put(home, "batch/sa.txt", "keep me");
-    o = call("create_files", "{\"name\":\"sa.txt\",\"count\":52,\"folder\":\"batch\"}", NO_CARD);
-    check(o && !has_error(o) && !t.asked && json_object_get_int_member(o, "created") == 52
+    o = call("create_files", "{\"name\":\"sa.txt\",\"count\":52,\"folder\":\"batch\",\"preview\":true}", NO_CARD);
+    check(o && !has_error(o) && json_object_get_int_member(o, "available") == 52
+              && g_strcmp0(string_member(o, "last_name", ""), "sa (53).txt") == 0 && !there(home, "batch/sa (2).txt"),
+          "preview reports actual free names without writing files");
+    o = call("create_files", "{\"name\":\"sa.txt\",\"count\":52,\"folder\":\"batch\"}", CANCEL);
+    check(has_error(o) && t.asked && strstr(t.title, "52") && strstr(t.detail, "batch") && !there(home, "batch/sa (2).txt"),
+          "declining the batch preview leaves the folder unchanged");
+    o = call("create_files", "{\"name\":\"sa.txt\",\"count\":52,\"folder\":\"batch\"}", ALLOW);
+    check(o && !has_error(o) && t.asked && json_object_get_int_member(o, "created") == 52
               && json_object_get_int_member(o, "existing_names_skipped") == 1
               && holds(home, "batch/sa.txt", "keep me") && holds(home, "batch/sa (2).txt", "")
               && holds(home, "batch/sa (53).txt", "") && !there(home, "batch/sa (54).txt"),
@@ -665,7 +1063,7 @@ int main(void)
     o = call("create_files", "{\"name\":\"sa.txt\",\"contents\":\"new note\\n\",\"folder\":\"batch\"}", NO_CARD);
     check(o && !has_error(o) && holds(home, "batch/sa.txt", "keep me") && holds(home, "batch/sa (54).txt", "new note\n"),
           "text is written under a new name and the existing file is preserved");
-    o = call("create_files", "{\"name\":\"Notes\",\"kind\":\"folder\",\"count\":2,\"folder\":\"batch\"}", NO_CARD);
+    o = call("create_files", "{\"name\":\"Notes\",\"kind\":\"folder\",\"count\":2,\"folder\":\"batch\"}", ALLOW);
     check(o && !has_error(o) && json_object_get_int_member(o, "created") == 2
               && there(home, "batch/Notes") && there(home, "batch/Notes (2)"),
           "the batch tool creates directories");
@@ -691,6 +1089,29 @@ int main(void)
     check(o && !has_error(o) && json_object_get_int_member(o, "transferred") == 1
               && !there(home, "scan/large.bin") && there(home, "batch/large.bin"),
           "confirming a move places the file in the destination");
+    o = call("file_history", "{}", NO_CARD);
+    check(o && g_strcmp0(string_member(object_at(array_member(o, "operations"), 0), "action", ""), "move") == 0,
+          "file history records the actual completed move");
+    put(home, "scan/large.bin", "new file at original path");
+    o = call("undo_files", "{}", ALLOW);
+    check(o && json_object_get_int_member(o, "skipped") == 1 && there(home, "batch/large.bin")
+              && holds(home, "scan/large.bin", "new file at original path"),
+          "undo preserves a destination that became occupied");
+    g_autofree char *original = g_build_filename(home, "scan", "large.bin", NULL);
+    g_unlink(original);
+    o = call("undo_files", "{}", ALLOW);
+    check(o && json_object_get_int_member(o, "undone") == 1 && !there(home, "batch/large.bin")
+              && holds(home, "scan/large.bin", "The largest test fixture"),
+          "undo restores a file to its original path");
+    o = call("create_files", "{\"name\":\"undo.txt\",\"count\":2,\"folder\":\"batch\"}", ALLOW);
+    check(o && json_object_get_int_member(o, "undoable_items") == 2, "created files enter the undo history");
+    put(home, "batch/undo.txt", "edited after creation");
+    o = call("undo_files", "{}", ALLOW);
+    check(o && json_object_get_int_member(o, "undone") == 1 && json_object_get_int_member(o, "skipped") == 1
+              && holds(home, "batch/undo.txt", "edited after creation") && !there(home, "batch/undo (2).txt"),
+          "undo trashes an unchanged file and preserves an edited one");
+    o = call("transfer_files", "{\"action\":\"move\",\"paths\":[\"scan/large.bin\"],\"destination\":\"batch\"}", ALLOW);
+    check(o && json_object_get_int_member(o, "transferred") == 1, "the restored file can be moved again");
     o = call("transfer_files", "{\"action\":\"rename\",\"paths\":[\"batch/large.bin\"],\"name\":\"sa.txt\"}", ALLOW);
     check(o && json_object_get_int_member(o, "failed") == 1 && there(home, "batch/large.bin") && holds(home, "batch/sa.txt", "keep me"),
           "rename preserves both items when the destination is taken");
@@ -902,7 +1323,10 @@ int main(void)
 
     // --- The web tools
     tools_forget();
-    check(!tools_web_available(WEB_SEARCH) && !declared("web_search") && !declared("read_page"), "no web tools without a way to the web");
+    g_autofree char *youtube_reader = g_find_program_in_path("yt-dlp");
+    check(!tools_web_available(WEB_SEARCH) && !declared("web_search") &&
+              declared("read_page") == (youtube_reader != NULL),
+          "only the independent YouTube reader can be offered without Google");
     tools_set_web(fake_web);
     check(declared("web_search") && declared("read_page"), "the web tools are offered");
 
@@ -1012,8 +1436,24 @@ int main(void)
     web_replies(WEB_QUOTA, NULL, now + 60);
     o = call("read_page", "{\"url\": \"https://example.org/\"}", NO_CARD);
     check(has_error(o) && strstr(t.activities->str, "quota for reading web pages") && !tools_web_available(WEB_PAGE)
-              && !declared("read_page"),
-          "a used up quota tells the user and is not offered");
+              && declared("read_page") == (youtube_reader != NULL),
+          "a used up quota tells the user and leaves independent YouTube reads available");
+    g_autofree char *extractor = at(test_programs, "yt-dlp");
+    put(home, "test-programs/yt-dlp",
+        "#!/bin/sh\n"
+        "for url do :; done\n"
+        "test \"$url\" = 'https://www.youtube.com/@example/videos' || exit 1\n"
+        "printf '%s\\n' '{\"title\":\"Example channel\",\"entries\":[{\"title\":\"Latest upload\","
+        "\"url\":\"https://www.youtube.com/watch?v=21AvKexTNA0\",\"view_count\":42}]}'\n");
+    check(g_chmod(extractor, 0700) == 0 && declared("read_page"), "the YouTube reader remains available without Google");
+    before = web.asked;
+    o = call("read_page", "{\"url\":\"https://www.youtube.com/@example/videos\"}", NO_CARD);
+    check(o && !has_error(o) && web.asked == before && !t.asked
+              && strstr(string_member(o, "content", ""), "Latest upload · 42 views")
+              && strstr(string_member(o, "content", ""), "https://www.youtube.com/watch?v=")
+              && *string_member(o, "checked_at", ""),
+          "a public YouTube listing returns freshly read entries and links without Google");
+    g_unlink(extractor);
     tools_set_web(fake_web);
     web_replies(WEB_FAILED, NULL, 0);
     o = call("web_search", "{\"query\": \"news\"}", NO_CARD);
@@ -1022,16 +1462,12 @@ int main(void)
     g_clear_pointer(&web.prompt, g_free);
 
     download_round_trip(home);
+    workflow_and_recovery(home);
 
     if (g_getenv("RUN7_MCP_MOCK"))
         mcp_round_trip();
-    if (g_getenv("RUN7_MPRIS_MOCK"))
+    if (mpris_mock)
         mpris_round_trip();
 
-    g_clear_pointer(&t.result, json_object_unref);
-    g_autofree char *remove = g_strdup_printf("rm -rf -- '%s'", home);
-    if (g_str_has_prefix(home, g_get_tmp_dir()) && strstr(home, "run7-tools-"))
-        g_spawn_command_line_sync(remove, NULL, NULL, NULL, NULL);
-    printf("%d of %d passed\n", total - failed, total);
-    return failed ? 1 : 0;
+    return finish_tests(home);
 }
